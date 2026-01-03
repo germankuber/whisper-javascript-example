@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Whisper Real-Time</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      max-width: 600px;
+      margin: 50px auto;
+      padding: 20px;
+      background: #1a1a2e;
+      color: #eee;
+    }
+    h1 {
+      text-align: center;
+      color: #00d4ff;
+    }
+    .container {
+      background: #16213e;
+      padding: 30px;
+      border-radius: 10px;
+      box-shadow: 0 4px 20px rgba(0,0,0,0.3);
+    }
+    button {
+      width: 100%;
+      padding: 15px;
+      font-size: 18px;
+      border: none;
+      border-radius: 8px;
+      cursor: pointer;
+      margin: 10px 0;
+      transition: all 0.3s;
+    }
+    #recordBtn {
+      background: #00d4ff;
+      color: #1a1a2e;
+    }
+    #recordBtn:hover {
+      background: #00b8e6;
+    }
+    #recordBtn.recording {
+      background: #ff4757;
+      animation: pulse 1s infinite;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.7; }
+    }
+    #status {
+      text-align: center;
+      margin: 20px 0;
+      padding: 10px;
+      background: #0f3460;
+      border-radius: 5px;
+      min-height: 24px;
+    }
+    #transcription {
+      background: #0f3460;
+      padding: 20px;
+      border-radius: 8px;
+      min-height: 150px;
+      margin-top: 20px;
+      white-space: pre-wrap;
+      line-height: 1.6;
+      max-height: 300px;
+      overflow-y: auto;
+    }
+    #transcription:empty::before {
+      content: "La transcripcion aparecera aqui...";
+      color: #666;
+    }
+    .progress {
+      width: 100%;
+      height: 4px;
+      background: #0f3460;
+      border-radius: 2px;
+      margin: 10px 0;
+      overflow: hidden;
+    }
+    .progress-bar {
+      height: 100%;
+      background: #00d4ff;
+      width: 0%;
+      transition: width 0.3s;
+    }
+    .current-chunk {
+      color: #00d4ff;
+      font-style: italic;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Whisper Real-Time</h1>
+
+    <div id="status">Cargando modelo... (puede tardar un minuto)</div>
+    <div class="progress">
+      <div class="progress-bar" id="progressBar"></div>
+    </div>
+
+    <button id="recordBtn" disabled>Iniciar Grabacion</button>
+
+    <div id="transcription"></div>
+  </div>
+
+  <script type="module">
+    import { pipeline } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1';
+
+    class WhisperClient {
+      constructor() {
+        this.transcriber = null;
+      }
+
+      async initialize(onProgress) {
+        this.transcriber = await pipeline(
+          'automatic-speech-recognition',
+          'onnx-community/whisper-tiny',
+          {
+            progress_callback: onProgress,
+            dtype: 'fp32'
+          }
+        );
+      }
+
+      async transcribe(audioData) {
+        if (!this.transcriber) {
+          throw new Error('Whisper not initialized');
+        }
+        const result = await this.transcriber(audioData, {
+          language: 'spanish',
+          task: 'transcribe'
+        });
+        return result.text;
+      }
+    }
+
+    class RealtimeRecorder {
+      constructor(onChunkReady) {
+        this.stream = null;
+        this.audioContext = null;
+        this.processor = null;
+        this.source = null;
+        this.audioBuffer = [];
+        this.onChunkReady = onChunkReady;
+        this.isRecording = false;
+        this.chunkDuration = 3; // seconds per chunk
+        this.sampleRate = 16000;
+      }
+
+      async start() {
+        this.stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            sampleRate: 16000,
+            channelCount: 1,
+            echoCancellation: true,
+            noiseSuppression: true
+          }
+        });
+
+        this.audioContext = new AudioContext({ sampleRate: this.sampleRate });
+        this.source = this.audioContext.createMediaStreamSource(this.stream);
+
+        // Use ScriptProcessorNode for capturing audio
+        const bufferSize = 4096;
+        this.processor = this.audioContext.createScriptProcessor(bufferSize, 1, 1);
+
+        this.audioBuffer = [];
+        this.isRecording = true;
+
+        const samplesPerChunk = this.sampleRate * this.chunkDuration;
+
+        this.processor.onaudioprocess = (e) => {
+          if (!this.isRecording) return;
+
+          const inputData = e.inputBuffer.getChannelData(0);
+          this.audioBuffer.push(...inputData);
+
+          // When we have enough samples, process a chunk
+          if (this.audioBuffer.length >= samplesPerChunk) {
+            const chunk = new Float32Array(this.audioBuffer.slice(0, samplesPerChunk));
+            this.audioBuffer = this.audioBuffer.slice(samplesPerChunk);
+            this.onChunkReady(chunk);
+          }
+        };
+
+        this.source.connect(this.processor);
+        this.processor.connect(this.audioContext.destination);
+      }
+
+      stop() {
+        this.isRecording = false;
+
+        // Process remaining audio
+        if (this.audioBuffer.length > this.sampleRate * 0.5) { // At least 0.5s
+          const chunk = new Float32Array(this.audioBuffer);
+          this.onChunkReady(chunk);
+        }
+
+        this.audioBuffer = [];
+
+        if (this.processor) {
+          this.processor.disconnect();
+          this.processor = null;
+        }
+        if (this.source) {
+          this.source.disconnect();
+          this.source = null;
+        }
+        if (this.audioContext) {
+          this.audioContext.close();
+          this.audioContext = null;
+        }
+        if (this.stream) {
+          this.stream.getTracks().forEach(track => track.stop());
+          this.stream = null;
+        }
+      }
+    }
+
+    // UI Controller
+    const statusEl = document.getElementById('status');
+    const progressBar = document.getElementById('progressBar');
+    const recordBtn = document.getElementById('recordBtn');
+    const transcriptionEl = document.getElementById('transcription');
+
+    const whisper = new WhisperClient();
+    let recorder = null;
+    let isRecording = false;
+    let fullTranscription = '';
+    let isProcessing = false;
+    let pendingChunks = [];
+
+    async function processChunk(audioData) {
+      pendingChunks.push(audioData);
+
+      if (isProcessing) return;
+
+      while (pendingChunks.length > 0) {
+        isProcessing = true;
+        const chunk = pendingChunks.shift();
+
+        try {
+          const text = await whisper.transcribe(chunk);
+          if (text && text.trim()) {
+            fullTranscription += text + ' ';
+            transcriptionEl.textContent = fullTranscription;
+            transcriptionEl.scrollTop = transcriptionEl.scrollHeight;
+          }
+        } catch (error) {
+          console.error('Transcription error:', error);
+        }
+      }
+
+      isProcessing = false;
+    }
+
+    async function init() {
+      try {
+        await whisper.initialize((progress) => {
+          if (progress.status === 'progress') {
+            const percent = Math.round(progress.progress);
+            progressBar.style.width = `${percent}%`;
+            statusEl.textContent = `Cargando modelo: ${percent}%`;
+          } else if (progress.status === 'done') {
+            progressBar.style.width = '100%';
+          }
+        });
+
+        statusEl.textContent = 'Listo! Haz clic para grabar.';
+        recordBtn.disabled = false;
+      } catch (error) {
+        statusEl.textContent = `Error cargando modelo: ${error.message}`;
+        console.error(error);
+      }
+    }
+
+    recordBtn.addEventListener('click', async () => {
+      if (!isRecording) {
+        try {
+          fullTranscription = '';
+          transcriptionEl.textContent = '';
+          pendingChunks = [];
+
+          recorder = new RealtimeRecorder(processChunk);
+          await recorder.start();
+
+          isRecording = true;
+          recordBtn.textContent = 'Detener Grabacion';
+          recordBtn.classList.add('recording');
+          statusEl.textContent = 'Grabando... transcribiendo en tiempo real';
+        } catch (error) {
+          statusEl.textContent = `Error de microfono: ${error.message}`;
+        }
+      } else {
+        isRecording = false;
+        recordBtn.textContent = 'Iniciar Grabacion';
+        recordBtn.classList.remove('recording');
+        statusEl.textContent = 'Procesando ultimos fragmentos...';
+
+        if (recorder) {
+          recorder.stop();
+          recorder = null;
+        }
+
+        // Wait for pending chunks to finish
+        while (isProcessing || pendingChunks.length > 0) {
+          await new Promise(r => setTimeout(r, 100));
+        }
+
+        statusEl.textContent = 'Listo! Haz clic para grabar de nuevo.';
+      }
+    });
+
+    init();
+  </script>
+</body>
+</html>
